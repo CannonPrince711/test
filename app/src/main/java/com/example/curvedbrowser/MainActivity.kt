@@ -375,6 +375,8 @@ class MainActivity : Activity(), SensorEventListener {
             val canvas = if (SOFTWARE_CANVAS || android.os.Build.VERSION.SDK_INT < 23) s.lockCanvas(null)
             else s.lockHardwareCanvas()
             try {
+                // buffers are recycled, so wipe leftovers or old frames ghost through
+                canvas.drawColor(Color.BLACK)
                 webView.draw(canvas)
             } finally {
                 s.unlockCanvasAndPost(canvas)
