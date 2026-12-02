@@ -18,25 +18,30 @@ import kotlin.math.sin
 
 /**
  * Draws a dark 3D room and a big curved (cylindrical) screen.
- * The WebView is painted into [onSurface]'s Surface by the activity; that Surface feeds an
- * external OES texture which is mapped onto the curved mesh. Camera sits at the cylinder axis,
- * so looking around is a pure rotation (no stereo, no parallax).
+ * The activity paints the WebView into the Surface handed to [onSurface]; that Surface feeds an
+ * external OES texture mapped onto the curved mesh. The camera sits on the cylinder axis, so
+ * looking around is a pure rotation (no stereo, no parallax).
  */
 class CurvedScreenRenderer(
-    private val texW: Int,
-    private val texH: Int,
+    @Volatile private var texW: Int,
+    @Volatile private var texH: Int,
     private val onSurface: (Surface) -> Unit
 ) : GLSurfaceView.Renderer {
 
     companion object {
-        const val RADIUS = 3f                       // distance from viewer to screen
-        const val ARC = 1.75f                       // horizontal arc in radians (~100 degrees)
-        const val SCREEN_H = RADIUS * ARC * 9f / 16f // keeps a 16:9 page undistorted
-        private const val COLS = 48
-        private const val FLOOR_Y = -1.8f
-        private const val CEIL_Y = 3.4f
-        private const val ROOM = 7f
+        private const val COLS = 64
+        private const val FLOOR_Y = -3.2f
+        private const val CEIL_Y = 5.5f
+        private const val ROOM = 10f
     }
+
+    /** Screen shape (world units / radians). Safe to change from any thread via [setShape]. */
+    @Volatile var radius = 3f
+        private set
+    @Volatile var arc = 1.75f
+        private set
+    @Volatile var height = 2.95f
+        private set
 
     /** World->eye rotation, written by the activity from the gyro, read on the GL thread. */
     @Volatile
@@ -47,6 +52,8 @@ class CurvedScreenRenderer(
     private val texMatrix = FloatArray(16).also { Matrix.setIdentityM(it, 0) }
 
     private val frameAvailable = AtomicBoolean(false)
+    private val meshDirty = AtomicBoolean(true)
+    private val sizeDirty = AtomicBoolean(false)
     private var surfaceTexture: SurfaceTexture? = null
     private var surface: Surface? = null
     private var texId = 0
@@ -54,12 +61,26 @@ class CurvedScreenRenderer(
     private var screenProg = 0
     private var roomProg = 0
 
-    private lateinit var screenMesh: FloatBuffer
-    private lateinit var bezelMesh: FloatBuffer
+    private var screenMesh: FloatBuffer? = null
+    private var bezelMesh: FloatBuffer? = null
     private lateinit var roomVerts: FloatBuffer
     private lateinit var roomIdx: ShortBuffer
     private lateinit var floorVerts: FloatBuffer
-    private var meshVertexCount = 0
+    private val meshVertexCount = (COLS + 1) * 2
+
+    fun setShape(radius: Float, arc: Float, height: Float) {
+        this.radius = radius
+        this.arc = arc
+        this.height = height
+        meshDirty.set(true)
+    }
+
+    /** Resize the texture the WebView is painted into. */
+    fun setBufferSize(w: Int, h: Int) {
+        texW = w
+        texH = h
+        sizeDirty.set(true)
+    }
 
     // ---- shaders -------------------------------------------------------------------------
 
@@ -97,12 +118,12 @@ class CurvedScreenRenderer(
         "uniform vec4 uSolid;\n" +
         "void main(){\n" +
         "  if (uSolid.a > 0.5) { gl_FragColor = uSolid; return; }\n" +
-        "  float h = clamp((vWorld.y + 1.8) / 5.2, 0.0, 1.0);\n" +
+        "  float h = clamp((vWorld.y + 3.2) / 8.7, 0.0, 1.0);\n" +
         "  vec3 col = mix(vec3(0.04, 0.04, 0.08), vec3(0.10, 0.12, 0.22), h);\n" +
         "  if (uGrid > 0.5) {\n" +
         "    vec2 q = abs(fract(vWorld.xz) - 0.5);\n" +
         "    float line = smoothstep(0.455, 0.5, max(q.x, q.y));\n" +
-        "    float fade = 1.0 - clamp(length(vWorld.xz) / 9.0, 0.0, 1.0);\n" +
+        "    float fade = 1.0 - clamp(length(vWorld.xz) / 12.0, 0.0, 1.0);\n" +
         "    col = mix(vec3(0.03, 0.03, 0.06), vec3(0.2, 0.45, 0.95), line * fade);\n" +
         "  }\n" +
         "  gl_FragColor = vec4(col, 1.0);\n" +
@@ -116,10 +137,6 @@ class CurvedScreenRenderer(
 
         screenProg = link(screenVs, screenFs)
         roomProg = link(roomVs, roomFs)
-
-        screenMesh = buildCurved(RADIUS, ARC, SCREEN_H)
-        bezelMesh = buildCurved(RADIUS + 0.02f, ARC + 0.07f, SCREEN_H + 0.14f)
-        meshVertexCount = (COLS + 1) * 2
 
         val x = ROOM
         val corners = floatArrayOf(
@@ -141,8 +158,6 @@ class CurvedScreenRenderer(
         floorVerts = floatBuf(floatArrayOf(-x, fy, -x,  x, fy, -x,  -x, fy, x,  x, fy, x))
 
         // external texture that receives the WebView pixels
-        surface?.release()
-        surfaceTexture?.release()
         val tex = IntArray(1)
         GLES20.glGenTextures(1, tex, 0)
         texId = tex[0]
@@ -152,13 +167,27 @@ class CurvedScreenRenderer(
         GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
         GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
 
+        rebuildMesh()
+        createSurface()
+    }
+
+    private fun createSurface() {
+        surface?.release()
+        surfaceTexture?.release()
         val st = SurfaceTexture(texId)
         st.setDefaultBufferSize(texW, texH)
         st.setOnFrameAvailableListener { frameAvailable.set(true) }
         surfaceTexture = st
         val s = Surface(st)
         surface = s
+        frameAvailable.set(false)
         onSurface(s)
+    }
+
+    private fun rebuildMesh() {
+        val r = radius
+        screenMesh = buildCurved(r, arc, height)
+        bezelMesh = buildCurved(r + 0.02f, arc + 0.2f / r, height + 0.2f)
     }
 
     override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) {
@@ -167,6 +196,9 @@ class CurvedScreenRenderer(
     }
 
     override fun onDrawFrame(gl: GL10?) {
+        if (sizeDirty.getAndSet(false)) createSurface()
+        if (meshDirty.getAndSet(false)) rebuildMesh()
+
         val st = surfaceTexture
         if (st != null && frameAvailable.getAndSet(false)) {
             st.updateTexImage()
@@ -190,14 +222,12 @@ class CurvedScreenRenderer(
         val aPos = GLES20.glGetAttribLocation(roomProg, "aPos")
         GLES20.glEnableVertexAttribArray(aPos)
 
-        // walls + ceiling (gradient)
         GLES20.glUniform1f(GLES20.glGetUniformLocation(roomProg, "uGrid"), 0f)
         roomVerts.position(0)
         GLES20.glVertexAttribPointer(aPos, 3, GLES20.GL_FLOAT, false, 12, roomVerts)
         roomIdx.position(0)
         GLES20.glDrawElements(GLES20.GL_TRIANGLES, 36, GLES20.GL_UNSIGNED_SHORT, roomIdx)
 
-        // glowing floor grid
         GLES20.glUniform1f(GLES20.glGetUniformLocation(roomProg, "uGrid"), 1f)
         floorVerts.position(0)
         GLES20.glVertexAttribPointer(aPos, 3, GLES20.GL_FLOAT, false, 12, floorVerts)
@@ -207,19 +237,21 @@ class CurvedScreenRenderer(
     }
 
     private fun drawBezel() {
+        val mesh = bezelMesh ?: return
         GLES20.glUseProgram(roomProg)
         GLES20.glUniformMatrix4fv(GLES20.glGetUniformLocation(roomProg, "uMVP"), 1, false, mvp, 0)
         GLES20.glUniform1f(GLES20.glGetUniformLocation(roomProg, "uGrid"), 0f)
         GLES20.glUniform4f(GLES20.glGetUniformLocation(roomProg, "uSolid"), 0.01f, 0.01f, 0.015f, 1f)
         val aPos = GLES20.glGetAttribLocation(roomProg, "aPos")
         GLES20.glEnableVertexAttribArray(aPos)
-        bezelMesh.position(0)
-        GLES20.glVertexAttribPointer(aPos, 3, GLES20.GL_FLOAT, false, 20, bezelMesh)
+        mesh.position(0)
+        GLES20.glVertexAttribPointer(aPos, 3, GLES20.GL_FLOAT, false, 20, mesh)
         GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, meshVertexCount)
         GLES20.glDisableVertexAttribArray(aPos)
     }
 
     private fun drawScreen() {
+        val mesh = screenMesh ?: return
         GLES20.glUseProgram(screenProg)
         GLES20.glUniformMatrix4fv(GLES20.glGetUniformLocation(screenProg, "uMVP"), 1, false, mvp, 0)
         GLES20.glUniformMatrix4fv(GLES20.glGetUniformLocation(screenProg, "uTex"), 1, false, texMatrix, 0)
@@ -231,10 +263,10 @@ class CurvedScreenRenderer(
         val aUV = GLES20.glGetAttribLocation(screenProg, "aUV")
         GLES20.glEnableVertexAttribArray(aPos)
         GLES20.glEnableVertexAttribArray(aUV)
-        screenMesh.position(0)
-        GLES20.glVertexAttribPointer(aPos, 3, GLES20.GL_FLOAT, false, 20, screenMesh)
-        screenMesh.position(3)
-        GLES20.glVertexAttribPointer(aUV, 2, GLES20.GL_FLOAT, false, 20, screenMesh)
+        mesh.position(0)
+        GLES20.glVertexAttribPointer(aPos, 3, GLES20.GL_FLOAT, false, 20, mesh)
+        mesh.position(3)
+        GLES20.glVertexAttribPointer(aUV, 2, GLES20.GL_FLOAT, false, 20, mesh)
         GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, meshVertexCount)
         GLES20.glDisableVertexAttribArray(aPos)
         GLES20.glDisableVertexAttribArray(aUV)

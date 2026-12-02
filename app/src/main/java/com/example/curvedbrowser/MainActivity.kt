@@ -32,6 +32,8 @@ import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
+import android.widget.SeekBar
+import android.widget.TextView
 import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.hypot
@@ -39,22 +41,37 @@ import kotlin.math.hypot
 class MainActivity : Activity(), SensorEventListener {
 
     companion object {
-        /** Page size in CSS pixels. The WebView is sized to this * screen density. */
-        private const val CSS_W = 1024
-        private const val CSS_H = 576
         private const val HOME = "https://duckduckgo.com"
 
         /** Flip to true if the curved screen stays black on your phone (slower, but more compatible). */
         private const val SOFTWARE_CANVAS = false
+
+        /** Page pixels scrolled per pixel of finger drag. */
+        private const val SCROLL_GAIN = 2.0f
+
+        private const val DEF_ARC_DEG = 100
+        private const val DEF_HEIGHT = 2.95f
+        private const val DEF_RADIUS = 3.0f
+        private const val DEF_CSS_W = 1024
     }
 
     private lateinit var glView: GLSurfaceView
     private lateinit var renderer: CurvedScreenRenderer
     private lateinit var webView: WebView
     private lateinit var urlBar: EditText
+    private lateinit var panel: LinearLayout
+    private lateinit var sbWidth: SeekBar
+    private lateinit var sbHeight: SeekBar
+    private lateinit var sbDistance: SeekBar
+    private lateinit var sbZoom: SeekBar
     private lateinit var sensorManager: SensorManager
     private var rotationSensor: Sensor? = null
 
+    // screen settings
+    private var arcDeg = DEF_ARC_DEG
+    private var height = DEF_HEIGHT
+    private var radius = DEF_RADIUS
+    private var cssW = DEF_CSS_W
     private var pageW = 0
     private var pageH = 0
 
@@ -77,14 +94,14 @@ class MainActivity : Activity(), SensorEventListener {
     private var yaw = 0f
     @Volatile private var recenterRequested = true
 
-    // touch -> page mapping
+    // touch handling
     private var downX = 0f
     private var downY = 0f
+    private var lastX = 0f
+    private var lastY = 0f
     private var dragging = false
-    private var dragAnchorX = 0f
-    private var dragAnchorY = 0f
-    private var dragLastX = 0f
-    private var dragLastY = 0f
+    private var anchorX = 0f
+    private var anchorY = 0f
     private var gestureDownTime = 0L
     private var touchSlop = 0
 
@@ -93,10 +110,9 @@ class MainActivity : Activity(), SensorEventListener {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         touchSlop = ViewConfiguration.get(this).scaledTouchSlop
-
         val density = resources.displayMetrics.density
-        pageW = (CSS_W * density).toInt()
-        pageH = (CSS_H * density).toInt()
+        loadPrefs()
+        computePageSize()
 
         sensorManager = getSystemService(SENSOR_SERVICE) as SensorManager
         rotationSensor = sensorManager.getDefaultSensor(Sensor.TYPE_GAME_ROTATION_VECTOR)
@@ -104,8 +120,7 @@ class MainActivity : Activity(), SensorEventListener {
 
         val root = FrameLayout(this)
 
-        // The real WebView. It sits underneath the GL view (which is opaque and covers it);
-        // we paint it into a texture ourselves every frame.
+        // The real WebView sits underneath the opaque GL view; we paint it into a texture ourselves.
         webView = WebView(this).apply {
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
@@ -125,6 +140,7 @@ class MainActivity : Activity(), SensorEventListener {
             surface = s
             ui.post { startDrawing() }
         }
+        pushShape()
         glView = GLSurfaceView(this).apply {
             setEGLContextClientVersion(2)
             setRenderer(renderer)
@@ -147,7 +163,7 @@ class MainActivity : Activity(), SensorEventListener {
         }
         root.addView(reticle, FrameLayout.LayoutParams(dotSize, dotSize, Gravity.CENTER))
 
-        // small toolbar: back, address, go, recenter
+        // toolbar: back, address, go, settings, recenter
         urlBar = EditText(this).apply {
             setSingleLine(true)
             setTextColor(Color.WHITE)
@@ -160,20 +176,50 @@ class MainActivity : Activity(), SensorEventListener {
                 if (actionId == EditorInfo.IME_ACTION_GO) { go(); true } else false
             }
         }
-        val back = toolButton("◀") { goBack() }
-        val goBtn = toolButton("Go") { go() }
-        val center = toolButton("⟲") { recenterRequested = true }
         val bar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setBackgroundColor(Color.argb(150, 0, 0, 0))
-            addView(back)
+            addView(toolButton("◀") { goBack() })
             addView(urlBar, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-            addView(goBtn)
-            addView(center)
+            addView(toolButton("Go") { go() })
+            addView(toolButton("⚙") { panel.visibility = if (panel.visibility == View.VISIBLE) View.GONE else View.VISIBLE })
+            addView(toolButton("⟲") { recenterRequested = true })
+        }
+
+        // screen settings panel
+        panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.argb(190, 0, 0, 0))
+            val pad = (10 * density).toInt()
+            setPadding(pad, pad, pad, pad)
+            visibility = View.GONE
+        }
+        sbWidth = addSlider("Width", 140, arcDeg - 40, { "${40 + it}°" }) {
+            arcDeg = 40 + it; pushShape()
+        }
+        sbHeight = addSlider("Height", 40, ((height - 1f) * 10f).toInt(), { "%.1f".format(1f + it * 0.1f) }) {
+            height = 1f + it * 0.1f; pushShape()
+        }
+        sbDistance = addSlider("Distance", 45, ((radius - 1.5f) * 10f).toInt(), { "%.1f".format(1.5f + it * 0.1f) }) {
+            radius = 1.5f + it * 0.1f; pushShape()
+        }
+        sbZoom = addSlider("Page width", 40, (cssW - 640) / 32, { "${640 + it * 32} px" }) {
+            cssW = 640 + it * 32
+        }
+        panel.addView(Button(this).apply {
+            text = "Reset to default"
+            setTextColor(Color.WHITE)
+            setOnClickListener { resetSettings() }
+        })
+
+        val top = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(bar, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+            addView(panel, LinearLayout.LayoutParams((340 * density).toInt(), ViewGroup.LayoutParams.WRAP_CONTENT))
         }
         root.addView(
-            bar,
+            top,
             FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP)
         )
 
@@ -189,6 +235,92 @@ class MainActivity : Activity(), SensorEventListener {
         setTextColor(Color.WHITE)
         setBackgroundColor(Color.TRANSPARENT)
         setOnClickListener { onClick() }
+    }
+
+    /** Adds a labelled slider to [panel]. [onChange] runs live; the page is re-laid out on release. */
+    private fun addSlider(
+        title: String,
+        max: Int,
+        start: Int,
+        fmt: (Int) -> String,
+        onChange: (Int) -> Unit
+    ): SeekBar {
+        val label = TextView(this).apply {
+            setTextColor(Color.WHITE)
+            textSize = 12f
+            text = title + ": " + fmt(start)
+        }
+        val sb = SeekBar(this)
+        sb.max = max
+        sb.progress = start.coerceIn(0, max)
+        sb.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) {
+                label.text = title + ": " + fmt(p)
+                if (fromUser) onChange(p)
+            }
+            override fun onStartTrackingTouch(s: SeekBar?) {}
+            override fun onStopTrackingTouch(s: SeekBar?) {
+                applyPageSize()
+                savePrefs()
+            }
+        })
+        panel.addView(label)
+        panel.addView(sb)
+        return sb
+    }
+
+    // ---- screen settings -----------------------------------------------------------------
+
+    private fun pushShape() {
+        renderer.setShape(radius, Math.toRadians(arcDeg.toDouble()).toFloat(), height)
+    }
+
+    /** Page size in pixels so the page keeps the same aspect ratio as the physical curved screen. */
+    private fun computePageSize() {
+        val d = resources.displayMetrics.density
+        val arcLen = radius * Math.toRadians(arcDeg.toDouble()).toFloat()
+        var w = (cssW * d).toInt().coerceIn(256, 4096)
+        var h = (w * height / arcLen).toInt()
+        if (h > 4096) {
+            w = (w * 4096f / h).toInt()
+            h = 4096
+        }
+        pageW = w
+        pageH = h.coerceAtLeast(200)
+    }
+
+    private fun applyPageSize() {
+        computePageSize()
+        webView.layoutParams = FrameLayout.LayoutParams(pageW, pageH)
+        renderer.setBufferSize(pageW, pageH)
+    }
+
+    private fun resetSettings() {
+        arcDeg = DEF_ARC_DEG
+        height = DEF_HEIGHT
+        radius = DEF_RADIUS
+        cssW = DEF_CSS_W
+        sbWidth.progress = arcDeg - 40
+        sbHeight.progress = ((height - 1f) * 10f).toInt()
+        sbDistance.progress = ((radius - 1.5f) * 10f).toInt()
+        sbZoom.progress = (cssW - 640) / 32
+        pushShape()
+        applyPageSize()
+        savePrefs()
+    }
+
+    private fun loadPrefs() {
+        val p = getSharedPreferences("cfg", MODE_PRIVATE)
+        arcDeg = p.getInt("arcDeg", DEF_ARC_DEG).coerceIn(40, 180)
+        height = p.getFloat("height", DEF_HEIGHT).coerceIn(1f, 5f)
+        radius = p.getFloat("radius", DEF_RADIUS).coerceIn(1.5f, 6f)
+        cssW = p.getInt("cssW", DEF_CSS_W).coerceIn(640, 1920)
+    }
+
+    private fun savePrefs() {
+        getSharedPreferences("cfg", MODE_PRIVATE).edit()
+            .putInt("arcDeg", arcDeg).putFloat("height", height)
+            .putFloat("radius", radius).putInt("cssW", cssW).apply()
     }
 
     // ---- navigation ----------------------------------------------------------------------
@@ -248,7 +380,7 @@ class MainActivity : Activity(), SensorEventListener {
                 s.unlockCanvasAndPost(canvas)
             }
         } catch (e: Exception) {
-            // surface was torn down while pausing/resuming; the next frame will recover
+            // surface was replaced or torn down; the next frame will recover
         }
     }
 
@@ -264,7 +396,6 @@ class MainActivity : Activity(), SensorEventListener {
         }
 
         if (recenterRequested) {
-            // heading of the camera's forward vector in OpenGL world coordinates
             yaw = atan2(-remapped[2], -remapped[6])
             recenterRequested = false
         }
@@ -283,18 +414,21 @@ class MainActivity : Activity(), SensorEventListener {
     /** Where the centre reticle hits the curved screen, in WebView pixels, or null if off-screen. */
     private fun reticlePixel(): Pair<Float, Float>? {
         val v = renderer.viewMatrix
+        val r = renderer.radius
+        val arc = renderer.arc
+        val h = renderer.height
         // ray through the screen centre, in room coordinates = -(third row of the view rotation)
         val dx = -v[2]
         val dy = -v[6]
         val dz = -v[10]
         val theta = atan2(dx, -dz)
-        if (abs(theta) > CurvedScreenRenderer.ARC / 2) return null
+        if (abs(theta) > arc / 2) return null
         val horiz = hypot(dx, dz)
         if (horiz < 1e-4f) return null
-        val y = dy / horiz * CurvedScreenRenderer.RADIUS
-        if (abs(y) > CurvedScreenRenderer.SCREEN_H / 2) return null
-        val px = (theta / CurvedScreenRenderer.ARC + 0.5f) * pageW
-        val py = (0.5f - y / CurvedScreenRenderer.SCREEN_H) * pageH
+        val y = dy / horiz * r
+        if (abs(y) > h / 2) return null
+        val px = (theta / arc + 0.5f) * pageW
+        val py = (0.5f - y / h) * pageH
         return Pair(px, py)
     }
 
@@ -305,32 +439,50 @@ class MainActivity : Activity(), SensorEventListener {
         ev.recycle()
     }
 
+    /**
+     * Scrolls whatever scrollable element is under (px, py) using JavaScript, which is more
+     * reliable than faking touch drags into a WebView that is hidden behind the GL view.
+     * Finger delta is in screen pixels; positive dy (finger down) scrolls the page up.
+     */
+    private fun scrollPage(px: Float, py: Float, fingerDx: Float, fingerDy: Float) {
+        val d = resources.displayMetrics.density
+        val cx = px / d
+        val cy = py / d
+        val sx = -fingerDx / d * SCROLL_GAIN
+        val sy = -fingerDy / d * SCROLL_GAIN
+        val js = "(function(x,y,dx,dy){" +
+            "var el=document.elementFromPoint(x,y);" +
+            "while(el&&el!==document.body&&el!==document.documentElement){" +
+            "var s=getComputedStyle(el);" +
+            "var cy=(s.overflowY=='auto'||s.overflowY=='scroll')&&el.scrollHeight>el.clientHeight;" +
+            "var cx=(s.overflowX=='auto'||s.overflowX=='scroll')&&el.scrollWidth>el.clientWidth;" +
+            "if(cy||cx){el.scrollBy(cx?dx:0,cy?dy:0);return;}" +
+            "el=el.parentElement;}" +
+            "window.scrollBy(dx,dy);})($cx,$cy,$sx,$sy);"
+        webView.evaluateJavascript(js, null)
+    }
+
     /** Tap = click where you are looking. Drag = scroll the page under the reticle. */
     private fun onGlTouch(e: MotionEvent) {
         when (e.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 downX = e.x; downY = e.y
+                lastX = e.x; lastY = e.y
                 dragging = false
             }
             MotionEvent.ACTION_MOVE -> {
-                val dx = e.x - downX
-                val dy = e.y - downY
-                if (!dragging && hypot(dx, dy) > touchSlop) {
+                if (!dragging && hypot(e.x - downX, e.y - downY) > touchSlop) {
                     val p = reticlePixel() ?: return
+                    anchorX = p.first; anchorY = p.second
                     dragging = true
-                    dragAnchorX = p.first; dragAnchorY = p.second
-                    gestureDownTime = SystemClock.uptimeMillis()
-                    sendToPage(MotionEvent.ACTION_DOWN, dragAnchorX, dragAnchorY)
-                }
-                if (dragging) {
-                    dragLastX = (dragAnchorX + dx).coerceIn(1f, pageW - 1f)
-                    dragLastY = (dragAnchorY + dy).coerceIn(1f, pageH - 1f)
-                    sendToPage(MotionEvent.ACTION_MOVE, dragLastX, dragLastY)
+                    lastX = e.x; lastY = e.y
+                } else if (dragging) {
+                    scrollPage(anchorX, anchorY, e.x - lastX, e.y - lastY)
+                    lastX = e.x; lastY = e.y
                 }
             }
             MotionEvent.ACTION_UP -> {
                 if (dragging) {
-                    sendToPage(MotionEvent.ACTION_UP, dragLastX, dragLastY)
                     dragging = false
                 } else {
                     val p = reticlePixel() ?: return
@@ -341,12 +493,7 @@ class MainActivity : Activity(), SensorEventListener {
                     webView.requestFocus()
                 }
             }
-            MotionEvent.ACTION_CANCEL -> {
-                if (dragging) {
-                    sendToPage(MotionEvent.ACTION_CANCEL, dragLastX, dragLastY)
-                    dragging = false
-                }
-            }
+            MotionEvent.ACTION_CANCEL -> dragging = false
         }
     }
 
